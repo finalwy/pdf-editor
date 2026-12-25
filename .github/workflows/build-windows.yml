@@ -1,0 +1,47 @@
+name: Build Windows Installer
+
+# 触发方式: 1) 在 Actions 页面手动运行  2) 推送 v* 标签自动运行并发布 Release
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: PyInstaller 打包 exe
+        run: |
+          pyinstaller --noconfirm --onefile --windowed --name PDFEditor `
+            --collect-all fitz main.py
+
+      - name: Inno Setup 生成安装包 (Windows Runner 已预装 Inno Setup 6)
+        shell: pwsh
+        run: & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' installer.iss
+
+      - name: 上传安装包 (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDFEditor-Setup
+          path: installer_output/*.exe
+
+      - name: 发布到 GitHub Release (仅打 tag 时)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: installer_output/*.exe
