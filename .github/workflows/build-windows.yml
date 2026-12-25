@@ -32,7 +32,8 @@ jobs:
 
       - name: Inno Setup 生成安装包 (Windows Runner 已预装 Inno Setup 6)
         shell: pwsh
-        run: & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' installer.iss
+        run: |
+          & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' installer.iss
 
       - name: 上传安装包 (Artifacts)
         uses: actions/upload-artifact@v4
