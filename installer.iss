@@ -2,7 +2,7 @@
 ; 前置条件: PyInstaller 已生成 dist\PDFEditor.exe
 
 #define MyAppName "PDF 编辑器"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.2"
 #define MyAppExeName "PDFEditor.exe"
 
 [Setup]

@@ -317,7 +317,12 @@ class PdfEditorApp:
         if not self.engine.is_open:
             return
         self.page = max(0, min(index, self.engine.page_count - 1))
-        png, w, h = self.engine.render_png(self.page, self.zoom)
+        try:
+            png, w, h = self.engine.render_png(self.page, self.zoom)
+        except Exception as e:
+            self.canvas.delete("all")
+            self._set_status(f"第 {self.page + 1} 页渲染失败: {e}")
+            return
         self._page_img = tk.PhotoImage(data=png)
         self.canvas.delete("all")
         self.canvas.create_image(0, 0, anchor="nw", image=self._page_img)
@@ -417,7 +422,8 @@ class PdfEditorApp:
         x, y = self._pdf_point(event)
         tool = self.tool.get()
         if tool == "text":
-            self._prompt_text(x, y)
+            # 延迟到按钮事件完全结束后再弹模态框, 避免与 Tk 自动 grab 冲突
+            self.root.after_idle(lambda: self._prompt_text(x, y))
         elif tool == "highlight":
             px, py = x * self.zoom, y * self.zoom
             self._temp_rect = self.canvas.create_rectangle(
@@ -547,7 +553,6 @@ class _TextInputDialog(tk.Toplevel):
         self.resizable(False, False)
         self.result = None
         self.transient(master)
-        self.grab_set()
         frm = ttk.Frame(self, padding=10)
         frm.pack(fill="both", expand=True)
         self.txt = tk.Text(frm, height=5, wrap="word")
@@ -555,14 +560,20 @@ class _TextInputDialog(tk.Toplevel):
         btns = ttk.Frame(frm)
         btns.pack(side="bottom", pady=8)
         ttk.Button(btns, text="确定", command=self._ok).pack(side="left", padx=6)
-        ttk.Button(btns, text="取消", command=self.destroy).pack(side="left")
-        self.txt.focus_set()
-        self.bind("<Return>", lambda e: None)  # 回车用于换行
+        ttk.Button(btns, text="取消", command=self._cancel).pack(side="left")
+        self.bind("<Escape>", lambda e: self._cancel())
+        # 标准模态顺序: 先等待窗口可见, 再抓取 grab, 最后阻塞等待关闭
         self.wait_visibility()
+        self.grab_set()
+        self.txt.focus_set()
         self.wait_window()
 
     def _ok(self):
         value = self.txt.get("1.0", "end").strip()
         if value:
             self.result = value
+        self.destroy()
+
+    def _cancel(self):
+        self.result = None
         self.destroy()
