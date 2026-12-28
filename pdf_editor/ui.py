@@ -40,6 +40,7 @@ class PdfEditorApp:
         self.color_var = tk.StringVar(value="红")
         self.size_var = tk.StringVar(value="14")
         self.annotations: dict[int, list[dict]] = {}   # 页索引 -> 批注列表
+        self.edits: dict[int, list[dict]] = {}         # 页索引 -> 原文编辑列表
         self._page_img = None         # 防止 PhotoImage 被 GC
         self._thumbs: list[tuple] = []
         self._drag = None             # 选择工具拖拽状态
@@ -127,7 +128,8 @@ class PdfEditorApp:
         right = ttk.Frame(body, width=180, padding=10)
         body.add(right, weight=0)
         ttk.Label(right, text="编辑工具", font=("", 11, "bold")).pack(anchor="w")
-        for value, label in [("select", "选择/移动"), ("text", "添加文字"), ("highlight", "高亮")]:
+        for value, label in [("select", "选择/移动"), ("text", "添加文字"), ("highlight", "高亮"),
+                              ("edit", "编辑原文")]:
             ttk.Radiobutton(right, text=label, value=value, variable=self.tool,
                             command=self._update_cursor).pack(anchor="w", pady=1)
         ttk.Separator(right, orient="horizontal").pack(fill="x", pady=8)
@@ -144,7 +146,7 @@ class PdfEditorApp:
             b.grid(row=i // 3, column=i % 3, padx=3, pady=3)
             self._color_btns[name] = b
         ttk.Separator(right, orient="horizontal").pack(fill="x", pady=8)
-        ttk.Label(right, text="提示:\n· 文字工具: 点击页面落笔\n· 高亮工具: 拖出选区\n· 右键批注可删除",
+        ttk.Label(right, text="提示:\n· 文字: 点击页面落笔\n· 高亮: 拖出选区\n· 编辑原文: 点击已有文字改写\n· 右键批注/编辑可删除",
                   foreground="#666", justify="left").pack(anchor="w")
 
         self._update_cursor()
@@ -181,6 +183,7 @@ class PdfEditorApp:
             messagebox.showerror("打开失败", f"无法打开该 PDF:\n{e}")
             return
         self.annotations.clear()
+        self.edits.clear()
         self.page = 0
         self._set_enabled(True)
         self._after_doc_changed(f"已打开: {os.path.basename(path)}")
@@ -197,13 +200,14 @@ class PdfEditorApp:
         if not path:
             return
         try:
-            self.engine.save_with_annotations(path, self.annotations)
+            self.engine.save_with_annotations(path, self.annotations, self.edits)
         except Exception as e:
             messagebox.showerror("保存失败", str(e))
             return
         total = sum(len(v) for v in self.annotations.values())
-        self._set_status(f"已导出: {path}  (含批注 {total} 处)")
-        messagebox.showinfo("成功", f"已保存到:\n{path}")
+        nedit = sum(len(v) for v in self.edits.values())
+        self._set_status(f"已导出: {path}  (批注 {total} 处, 原文编辑 {nedit} 处)")
+        messagebox.showinfo("成功", f"已保存到:\n{path}\n\n批注 {total} 处，原文编辑 {nedit} 处")
 
     def merge_pdfs(self):
         paths = filedialog.askopenfilenames(title="选择要合并到末尾的 PDF",
@@ -268,39 +272,47 @@ class PdfEditorApp:
             self._after_doc_changed(f"页面已移动到第 {new + 1} 位")
 
     def clear_page_annotations(self):
-        if self.annotations.get(self.page):
-            del self.annotations[self.page]
+        had = bool(self.annotations.get(self.page)) or bool(self.edits.get(self.page))
+        self.annotations.pop(self.page, None)
+        self.edits.pop(self.page, None)
+        if had:
             self.show_page(self.page)
-            self._set_status("已清除当前页批注")
+            self._set_status("已清除当前页批注与原文编辑")
 
     # ---------- 批注索引重映射 ----------
 
     def _remap_annotations_delete(self, deleted: int):
-        new = {}
-        for pi, anns in self.annotations.items():
-            if pi == deleted:
-                continue
-            new[pi - 1 if pi > deleted else pi] = anns
-        self.annotations = new
+        def mp(src):
+            out = {}
+            for pi, v in src.items():
+                if pi == deleted:
+                    continue
+                out[pi - 1 if pi > deleted else pi] = v
+            return out
+        self.annotations = mp(self.annotations)
+        self.edits = mp(self.edits)
 
     def _remap_annotations_move(self, old: int, new_index: int):
-        shift = {}
-        for pi, anns in self.annotations.items():
-            if pi == old:
-                shift[new_index] = anns
-            elif old < new_index and old < pi <= new_index:
-                shift[pi - 1] = anns
-            elif old > new_index and new_index <= pi < old:
-                shift[pi + 1] = anns
-            else:
-                shift[pi] = anns
-        self.annotations = shift
+        def mp(src):
+            out = {}
+            for pi, v in src.items():
+                if pi == old:
+                    out[new_index] = v
+                elif old < new_index and old < pi <= new_index:
+                    out[pi - 1] = v
+                elif old > new_index and new_index <= pi < old:
+                    out[pi + 1] = v
+                else:
+                    out[pi] = v
+            return out
+        self.annotations = mp(self.annotations)
+        self.edits = mp(self.edits)
 
     def _remap_annotations_insert(self, at: int, count: int):
-        new = {}
-        for pi, anns in self.annotations.items():
-            new[pi + count if pi >= at else pi] = anns
-        self.annotations = new
+        def mp(src):
+            return {pi + count if pi >= at else pi: v for pi, v in src.items()}
+        self.annotations = mp(self.annotations)
+        self.edits = mp(self.edits)
 
     # ================= 页面渲染 =================
 
@@ -332,6 +344,16 @@ class PdfEditorApp:
 
     def _draw_overlays(self):
         self.canvas.delete("ann")
+        z = self.zoom
+        # 原文编辑: 白底遮盖原字 + 写新字, 模拟涂销后效果
+        for ed in self.edits.get(self.page, []):
+            x0, y0, x1, y1 = ed["rect"]
+            self.canvas.create_rectangle(x0 * z, y0 * z, x1 * z, y1 * z,
+                                         fill="white", outline="#00a040", width=1, tags="ann")
+            px, py = ed["pos"]
+            self.canvas.create_text(px * z, py * z, anchor="sw", text=ed["text"],
+                                    fill=_hex(ed["rgb"]),
+                                    font=("", max(7, int(ed["size"] * z))), tags="ann")
         for i, ann in enumerate(self.annotations.get(self.page, [])):
             if ann["type"] == "text":
                 x, y = ann["pos"]
@@ -411,6 +433,7 @@ class PdfEditorApp:
     def _update_cursor(self):
         self.canvas.configure(cursor={
             "select": "fleur", "text": "xterm", "highlight": "crosshair",
+            "edit": "xterm",
         }.get(self.tool.get(), "arrow"))
 
     def _pdf_point(self, event) -> tuple[float, float]:
@@ -424,6 +447,12 @@ class PdfEditorApp:
         if tool == "text":
             # 延迟到按钮事件完全结束后再弹模态框, 避免与 Tk 自动 grab 冲突
             self.root.after_idle(lambda: self._prompt_text(x, y))
+        elif tool == "edit":
+            info = self.engine.find_line_at(self.page, x, y)
+            if info is None:
+                self._set_status("点击处没有可编辑的文字(可能是扫描图片)")
+                return
+            self.root.after_idle(lambda: self._prompt_edit(info))
         elif tool == "highlight":
             px, py = x * self.zoom, y * self.zoom
             self._temp_rect = self.canvas.create_rectangle(
@@ -471,10 +500,20 @@ class PdfEditorApp:
         self._drag = None
 
     def _on_right_click(self, event):
-        """右键删除命中的批注。"""
+        """右键删除命中的批注/原文编辑。"""
         if not self.engine.is_open:
             return
         x, y = self._pdf_point(event)
+        # 编辑工具: 优先撤销命中的原文编辑
+        if self.tool.get() == "edit":
+            idx = self._hit_edit(x, y)
+            if idx is not None:
+                self.edits[self.page].pop(idx)
+                if not self.edits[self.page]:
+                    del self.edits[self.page]
+                self.show_page(self.page)
+                self._set_status("已撤销 1 处原文编辑")
+            return
         idx = self._hit_annotation(x, y)
         if idx is None:
             # 文字工具下右键空白 = 落笔添加文字
@@ -504,6 +543,17 @@ class PdfEditorApp:
         self._add_annotation({"type": "text", "pos": (x, y), "text": text,
                               "size": size, "rgb": dict(COLORS)[self.color_var.get()]})
 
+    def _prompt_edit(self, info: dict):
+        """弹出预填原文的编辑框, 确认后记录一次原文编辑。"""
+        dlg = _TextInputDialog(self.root, initial=info["text"], title="编辑原文")
+        if dlg.result is None or dlg.result == info["text"]:
+            return
+        op = {"rect": info["rect"], "pos": info["pos"], "text": dlg.result,
+              "size": info["size"], "rgb": info["rgb"]}
+        self.edits.setdefault(self.page, []).append(op)
+        self.show_page(self.page)
+        self._set_status(f"已编辑 1 处原文 (第 {self.page + 1} 页)")
+
     def _add_annotation(self, ann: dict):
         self.annotations.setdefault(self.page, []).append(ann)
         self._draw_overlays()
@@ -522,6 +572,15 @@ class PdfEditorApp:
                 x0, y0, x1, y1 = ann["rect"]
                 if x0 <= x <= x1 and y0 <= y <= y1:
                     return i
+        return None
+
+    def _hit_edit(self, x: float, y: float):
+        """返回命中原文编辑的索引, 未命中返回 None。"""
+        lst = self.edits.get(self.page, [])
+        for i in range(len(lst) - 1, -1, -1):
+            x0, y0, x1, y1 = lst[i]["rect"]
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return i
         return None
 
     @staticmethod
@@ -546,9 +605,9 @@ class PdfEditorApp:
 class _TextInputDialog(tk.Toplevel):
     """多行文字输入弹窗, 确认后通过 .result 返回文本。"""
 
-    def __init__(self, master):
+    def __init__(self, master, initial="", title="输入批注文字"):
         super().__init__(master)
-        self.title("输入批注文字")
+        self.title(title)
         self.geometry("360x180")
         self.resizable(False, False)
         self.result = None
@@ -557,6 +616,8 @@ class _TextInputDialog(tk.Toplevel):
         frm.pack(fill="both", expand=True)
         self.txt = tk.Text(frm, height=5, wrap="word")
         self.txt.pack(fill="both", expand=True)
+        if initial:
+            self.txt.insert("1.0", initial)
         btns = ttk.Frame(frm)
         btns.pack(side="bottom", pady=8)
         ttk.Button(btns, text="确定", command=self._ok).pack(side="left", padx=6)

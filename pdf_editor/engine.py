@@ -49,6 +49,45 @@ class PdfEngine:
         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), annots=False)
         return pix.tobytes("png"), pix.width, pix.height
 
+    # ---------- 原文定位 (内容编辑) ----------
+
+    def find_line_at(self, index: int, pdf_x: float, pdf_y: float):
+        """返回点击处命中的文本行信息, 未命中返回 None。
+
+        返回 dict: {'text','rect'(涂销区),'pos'(新文字基线),'size','rgb'}
+        """
+        page = self.doc[index]
+        d = page.get_text("dict")
+        best = None
+        for block in d.get("blocks", []):
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                x0, y0, x1, y1 = line["bbox"]
+                if not (x0 - 2 <= pdf_x <= x1 + 2 and y0 - 2 <= pdf_y <= y1 + 2):
+                    continue
+                spans = line.get("spans", [])
+                text = "".join(s.get("text", "") for s in spans)
+                if not text.strip() or not spans:
+                    continue
+                # 取字号最大、字符最多的 span 作为主样式
+                dom = max(spans, key=lambda s: (s.get("size", 0), len(s.get("text", ""))))
+                color_int = dom.get("color", 0)
+                rgb = ((color_int >> 16) & 255, (color_int >> 8) & 255, color_int & 255)
+                # 新文字基线: 行左端 x, 各 span 基线 y 的最大值
+                origin_x = min(s["origin"][0] for s in spans)
+                origin_y = max(s["origin"][1] for s in spans)
+                size = dom.get("size", 12)
+                best = {
+                    "text": text,
+                    "rect": (x0 - 1, y0 - 1, x1 + 1, y1 + 1),
+                    "pos": (origin_x, origin_y),
+                    "size": round(size, 1),
+                    "rgb": rgb,
+                }
+                return best
+        return None
+
     # ---------- 页面操作 ----------
 
     def delete_page(self, index: int):
@@ -97,18 +136,40 @@ class PdfEngine:
 
     # ---------- 批注烘焙与导出 ----------
 
-    def save_with_annotations(self, out_path: str, annotations: dict[int, list[dict]]):
-        """把内存批注渲染进文档副本并导出到 out_path。
+    def save_with_annotations(self, out_path: str, annotations: dict[int, list[dict]],
+                              edits: dict[int, list[dict]] | None = None):
+        """把内存批注与原文编辑渲染进文档副本并导出到 out_path。
 
         annotations: {页索引: [批注dict, ...]}
         批注dict 结构见 ui.py:
           text     : {'type':'text', 'pos':(x,y), 'text':str, 'size':float, 'rgb':(r,g,b)}
           highlight: {'type':'highlight', 'rect':(x0,y0,x1,y1), 'rgb':(r,g,b)}
           image    : {'type':'image', 'pos':(x,y), 'width':float, 'data':png_bytes}
+        edits: {页索引: [{'rect','pos','text','size','rgb'}, ...]} —— 涂销原文后同位重写
         """
+        edits = edits or {}
         tmp = fitz.open()
         try:
             tmp.insert_pdf(self.doc)
+            # 阶段 1: 对原文编辑区域施加涂销 (真正删除底层文字)
+            for page_index, ops in edits.items():
+                if not (0 <= page_index < tmp.page_count):
+                    continue
+                page = tmp[page_index]
+                for op in ops:
+                    page.add_redact_annot(fitz.Rect(*op["rect"]))
+                page.apply_redactions(
+                    images=getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0),
+                    graphics=getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0),
+                )
+            # 阶段 2: 在原基线位置写回新文字
+            for page_index, ops in edits.items():
+                if not (0 <= page_index < tmp.page_count):
+                    continue
+                page = tmp[page_index]
+                for op in ops:
+                    self._insert_line(page, op)
+            # 阶段 3: 叠加普通批注
             for page_index, ann_list in annotations.items():
                 if not (0 <= page_index < tmp.page_count):
                     continue
@@ -118,6 +179,20 @@ class PdfEngine:
             tmp.save(out_path, garbage=3, deflate=True)
         finally:
             tmp.close()
+
+    @staticmethod
+    def _insert_line(page: "fitz.Page", op: dict):
+        """在基线 pos 处写入一行新文字, 沿用原字号与颜色。"""
+        size = float(op.get("size", 12)) or 12
+        rgb = tuple(c / 255.0 for c in op.get("rgb", (0, 0, 0)))
+        text = str(op.get("text", ""))
+        if not text:
+            return
+        # 含非 ASCII 用内置中文字体, 否则用 Helvetica 以保留西文度量
+        fontname = "helv" if all(ord(c) < 128 for c in text) else "china-s"
+        x, y = op["pos"]
+        page.insert_text(fitz.Point(x, y), text, fontname=fontname,
+                         fontsize=size, color=rgb)
 
     @staticmethod
     def _apply_annotation(page: "fitz.Page", ann: dict):
