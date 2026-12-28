@@ -145,7 +145,7 @@ class PdfEditorApp:
             self._color_btns[name] = b
         ttk.Separator(right, orient="horizontal").pack(fill="x", pady=8)
         ttk.Label(right, text="提示:\n· 文字工具: 点击页面落笔\n· 高亮工具: 拖出选区\n· 右键批注可删除",
-                  foreground="#666").pack(anchor="w", justify="left")
+                  foreground="#666", justify="left").pack(anchor="w")
 
         self._update_cursor()
 
